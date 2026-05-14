@@ -5,24 +5,27 @@ from pydantic import BaseModel
 import boto3
 import requests
 
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
 from datetime import datetime, timedelta
 
 from database import engine, SessionLocal
 from models import Base, Resource
 
 # =========================================================
-# CREATE TABLES
+# DATABASE
 # =========================================================
 
 Base.metadata.create_all(bind=engine)
 
 # =========================================================
-# FASTAPI APP
+# FASTAPI
 # =========================================================
 
 app = FastAPI(
     title="FinOps + AIOps Platform",
-    version="10.0"
+    version="12.0"
 )
 
 # =========================================================
@@ -45,10 +48,30 @@ AWS_REGION = "ap-south-1"
 
 OLLAMA_MODEL = "phi3:mini"
 
-OLLAMA_URL = "http://13.127.179.188:11434/api/generate"
+# NGINX REVERSE PROXY URL
+OLLAMA_URL = "http://13.127.179.188/api/generate"
 
 # =========================================================
-# CHAT REQUEST MODEL
+# FAST HTTP SESSION
+# =========================================================
+
+session = requests.Session()
+
+retry_strategy = Retry(
+    total=1,
+    backoff_factor=0.3
+)
+
+adapter = HTTPAdapter(
+    pool_connections=50,
+    pool_maxsize=50,
+    max_retries=retry_strategy
+)
+
+session.mount("http://", adapter)
+
+# =========================================================
+# REQUEST MODEL
 # =========================================================
 
 class ChatRequest(BaseModel):
@@ -87,7 +110,7 @@ def home():
 
     return {
         "message": "FinOps + AIOps Platform Running",
-        "version": "10.0"
+        "version": "12.0"
     }
 
 # =========================================================
@@ -108,63 +131,125 @@ def health():
 @app.get("/api/dashboard-summary")
 def dashboard_summary():
 
-    response = ec2.describe_instances()
+    try:
 
-    total_instances = 0
-    running_instances = 0
-    stopped_instances = 0
+        response = ec2.describe_instances()
 
-    for reservation in response["Reservations"]:
+        total_instances = 0
+        running_instances = 0
+        stopped_instances = 0
 
-        for instance in reservation["Instances"]:
+        for reservation in response["Reservations"]:
 
-            state = instance["State"]["Name"]
+            for instance in reservation["Instances"]:
 
-            if state == "terminated":
-                continue
+                state = instance["State"]["Name"]
 
-            total_instances += 1
+                if state == "terminated":
+                    continue
 
-            if state == "running":
-                running_instances += 1
+                total_instances += 1
 
-            if state == "stopped":
-                stopped_instances += 1
+                if state == "running":
+                    running_instances += 1
 
-    today = datetime.utcnow().date()
+                elif state == "stopped":
+                    stopped_instances += 1
 
-    start = str(today - timedelta(days=7))
-    end = str(today)
+        today = datetime.utcnow().date()
 
-    cost_response = ce.get_cost_and_usage(
+        start = str(today - timedelta(days=7))
+        end = str(today)
 
-        TimePeriod={
-            'Start': start,
-            'End': end
-        },
+        total_cost = 0
 
-        Granularity='MONTHLY',
+        try:
 
-        Metrics=['UnblendedCost']
-    )
+            cost_response = ce.get_cost_and_usage(
 
-    total_cost = round(float(
-        cost_response['ResultsByTime'][0]['Total']['UnblendedCost']['Amount']
-    ), 2)
+                TimePeriod={
+                    'Start': start,
+                    'End': end
+                },
 
-    return {
+                Granularity='MONTHLY',
 
-        "total_instances": total_instances,
+                Metrics=['UnblendedCost']
+            )
 
-        "running_instances": running_instances,
+            total_cost = round(float(
+                cost_response['ResultsByTime'][0]['Total']['UnblendedCost']['Amount']
+            ), 2)
 
-        "stopped_instances": stopped_instances,
+        except:
+            pass
 
-        "weekly_cost": total_cost
-    }
+        return {
+
+            "total_instances": total_instances,
+
+            "running_instances": running_instances,
+
+            "stopped_instances": stopped_instances,
+
+            "weekly_cost": total_cost
+        }
+
+    except Exception as e:
+
+        return {
+            "error": str(e)
+        }
 
 # =========================================================
-# EC2 INVENTORY + METRICS
+# FAST CPU UTILIZATION
+# =========================================================
+
+def get_cpu_average(instance_id):
+
+    try:
+
+        cpu_metrics = cloudwatch.get_metric_statistics(
+
+            Namespace='AWS/EC2',
+
+            MetricName='CPUUtilization',
+
+            Dimensions=[
+                {
+                    'Name': 'InstanceId',
+                    'Value': instance_id
+                }
+            ],
+
+            StartTime=datetime.utcnow() - timedelta(hours=1),
+
+            EndTime=datetime.utcnow(),
+
+            Period=300,
+
+            Statistics=['Average']
+        )
+
+        datapoints = cpu_metrics.get("Datapoints", [])
+
+        if datapoints:
+
+            latest = sorted(
+                datapoints,
+                key=lambda x: x['Timestamp'],
+                reverse=True
+            )[0]
+
+            return round(latest["Average"], 2)
+
+    except:
+        pass
+
+    return 0
+
+# =========================================================
+# EC2 INVENTORY
 # =========================================================
 
 @app.get("/api/ec2")
@@ -172,270 +257,122 @@ def get_ec2_instances():
 
     db = SessionLocal()
 
-    response = ec2.describe_instances()
+    try:
 
-    results = []
+        response = ec2.describe_instances()
 
-    for reservation in response["Reservations"]:
+        results = []
 
-        for instance in reservation["Instances"]:
+        for reservation in response["Reservations"]:
 
-            state = instance["State"]["Name"]
+            for instance in reservation["Instances"]:
 
-            if state == "terminated":
-                continue
+                state = instance["State"]["Name"]
 
-            instance_id = instance["InstanceId"]
+                if state == "terminated":
+                    continue
 
-            instance_type = instance["InstanceType"]
+                instance_id = instance["InstanceId"]
 
-            # =====================================================
-            # CPU UTILIZATION
-            # =====================================================
+                instance_type = instance["InstanceType"]
 
-            cpu_avg = 0
+                cpu_avg = get_cpu_average(instance_id)
 
-            try:
+                recommendation = "Optimal"
 
-                cpu_metrics = cloudwatch.get_metric_statistics(
+                savings = "$0"
 
-                    Namespace='AWS/EC2',
+                utilization_status = "Healthy"
 
-                    MetricName='CPUUtilization',
+                if cpu_avg < 10:
 
-                    Dimensions=[
-                        {
-                            'Name': 'InstanceId',
-                            'Value': instance_id
-                        }
-                    ],
+                    utilization_status = "Underutilized"
 
-                    StartTime=datetime.utcnow() - timedelta(days=7),
+                    recommendation = "Downsize Instance"
 
-                    EndTime=datetime.utcnow(),
+                    savings = "$15/month"
 
-                    Period=86400,
+                elif cpu_avg > 75:
 
-                    Statistics=['Average']
+                    utilization_status = "High Usage"
+
+                    recommendation = "Scale Up"
+
+                efficiency_score = round(
+                    min(cpu_avg / 10, 10),
+                    2
                 )
 
-                if cpu_metrics["Datapoints"]:
+                estimated_cost = "$15"
 
-                    cpu_avg = round(
+                if "micro" in instance_type:
+                    estimated_cost = "$8"
 
-                        sum(
-                            d["Average"]
-                            for d in cpu_metrics["Datapoints"]
-                        ) / len(cpu_metrics["Datapoints"]),
+                elif "medium" in instance_type:
+                    estimated_cost = "$25"
 
-                        2
-                    )
+                elif "large" in instance_type:
+                    estimated_cost = "$50"
 
-            except:
-                cpu_avg = 0
+                try:
 
-            # =====================================================
-            # NETWORK IN
-            # =====================================================
+                    existing = db.query(Resource).filter(
+                        Resource.resource_id == instance_id
+                    ).first()
 
-            network_in = 0
+                    if not existing:
 
-            try:
+                        db_resource = Resource(
+                            resource_id=instance_id,
+                            resource_type=instance_type,
+                            state=state
+                        )
 
-                network_metrics = cloudwatch.get_metric_statistics(
+                        db.add(db_resource)
 
-                    Namespace='AWS/EC2',
+                except:
+                    pass
 
-                    MetricName='NetworkIn',
+                results.append({
 
-                    Dimensions=[
-                        {
-                            'Name': 'InstanceId',
-                            'Value': instance_id
-                        }
-                    ],
+                    "instance_id": instance_id,
 
-                    StartTime=datetime.utcnow() - timedelta(days=7),
+                    "instance_type": instance_type,
 
-                    EndTime=datetime.utcnow(),
+                    "state": state,
 
-                    Period=86400,
+                    "cpu_avg": cpu_avg,
 
-                    Statistics=['Average']
-                )
+                    "utilization_status": utilization_status,
 
-                if network_metrics["Datapoints"]:
+                    "efficiency_score": efficiency_score,
 
-                    network_in = round(
+                    "estimated_cost": estimated_cost,
 
-                        sum(
-                            d["Average"]
-                            for d in network_metrics["Datapoints"]
-                        ) / len(network_metrics["Datapoints"]),
+                    "monthly_savings": savings,
 
-                        2
-                    )
+                    "recommendation": recommendation
+                })
 
-            except:
-                network_in = 0
+        db.commit()
 
-            # =====================================================
-            # NETWORK OUT
-            # =====================================================
+        return {
 
-            network_out = 0
+            "total_instances": len(results),
 
-            try:
+            "instances": results
+        }
 
-                network_metrics = cloudwatch.get_metric_statistics(
+    except Exception as e:
 
-                    Namespace='AWS/EC2',
+        return {
+            "instances": [],
+            "error": str(e)
+        }
 
-                    MetricName='NetworkOut',
+    finally:
 
-                    Dimensions=[
-                        {
-                            'Name': 'InstanceId',
-                            'Value': instance_id
-                        }
-                    ],
-
-                    StartTime=datetime.utcnow() - timedelta(days=7),
-
-                    EndTime=datetime.utcnow(),
-
-                    Period=86400,
-
-                    Statistics=['Average']
-                )
-
-                if network_metrics["Datapoints"]:
-
-                    network_out = round(
-
-                        sum(
-                            d["Average"]
-                            for d in network_metrics["Datapoints"]
-                        ) / len(network_metrics["Datapoints"]),
-
-                        2
-                    )
-
-            except:
-                network_out = 0
-
-            # =====================================================
-            # RIGHTSIZING LOGIC
-            # =====================================================
-
-            recommendation = "Optimal"
-
-            savings = "$0"
-
-            utilization_status = "Healthy"
-
-            if cpu_avg < 10:
-
-                utilization_status = "Underutilized"
-
-                if instance_type == "t3.small":
-
-                    recommendation = "t3.micro"
-
-                    savings = "$10/month"
-
-                elif instance_type == "t3.medium":
-
-                    recommendation = "t3.small"
-
-                    savings = "$20/month"
-
-            elif cpu_avg > 70:
-
-                utilization_status = "High Usage"
-
-                recommendation = "Scale Up"
-
-            # =====================================================
-            # EFFICIENCY SCORE
-            # =====================================================
-
-            efficiency_score = round(
-                min(cpu_avg / 15, 10),
-                2
-            )
-
-            # =====================================================
-            # ESTIMATED COST
-            # =====================================================
-
-            estimated_cost = "$15"
-
-            if "micro" in instance_type:
-                estimated_cost = "$8"
-
-            elif "medium" in instance_type:
-                estimated_cost = "$30"
-
-            elif "large" in instance_type:
-                estimated_cost = "$60"
-
-            # =====================================================
-            # DATABASE SAVE
-            # =====================================================
-
-            existing = db.query(Resource).filter(
-                Resource.resource_id == instance_id
-            ).first()
-
-            if not existing:
-
-                db_resource = Resource(
-                    resource_id=instance_id,
-                    resource_type=instance_type,
-                    state=state
-                )
-
-                db.add(db_resource)
-
-            # =====================================================
-            # RESPONSE
-            # =====================================================
-
-            results.append({
-
-                "instance_id": instance_id,
-
-                "instance_type": instance_type,
-
-                "state": state,
-
-                "cpu_avg": cpu_avg,
-
-                "network_in": network_in,
-
-                "network_out": network_out,
-
-                "utilization_status": utilization_status,
-
-                "efficiency_score": efficiency_score,
-
-                "estimated_cost": estimated_cost,
-
-                "monthly_savings": savings,
-
-                "recommendation": recommendation
-            })
-
-    db.commit()
-    db.close()
-
-    return {
-
-        "total_instances": len(results),
-
-        "instances": results
-    }
+        db.close()
 
 # =========================================================
 # COST ANALYSIS
@@ -444,60 +381,71 @@ def get_ec2_instances():
 @app.get("/api/costs")
 def get_aws_costs():
 
-    today = datetime.utcnow().date()
+    try:
 
-    start = str(today - timedelta(days=7))
-    end = str(today)
+        today = datetime.utcnow().date()
 
-    response = ce.get_cost_and_usage(
+        start = str(today - timedelta(days=7))
+        end = str(today)
 
-        TimePeriod={
-            'Start': start,
-            'End': end
-        },
+        response = ce.get_cost_and_usage(
 
-        Granularity='DAILY',
+            TimePeriod={
+                'Start': start,
+                'End': end
+            },
 
-        Metrics=['UnblendedCost'],
+            Granularity='DAILY',
 
-        GroupBy=[
-            {
-                'Type': 'DIMENSION',
-                'Key': 'SERVICE'
-            }
-        ]
-    )
+            Metrics=['UnblendedCost'],
 
-    services = []
+            GroupBy=[
+                {
+                    'Type': 'DIMENSION',
+                    'Key': 'SERVICE'
+                }
+            ]
+        )
 
-    for day in response['ResultsByTime']:
+        services = []
 
-        for group in day['Groups']:
+        for day in response['ResultsByTime']:
 
-            service = group['Keys'][0]
+            for group in day['Groups']:
 
-            amount = float(
-                group['Metrics']['UnblendedCost']['Amount']
-            )
+                service = group['Keys'][0]
 
-            services.append({
+                amount = float(
+                    group['Metrics']['UnblendedCost']['Amount']
+                )
 
-                "service": service,
+                if amount > 0:
 
-                "cost": round(amount, 4)
-            })
+                    services.append({
 
-    services.sort(
-        key=lambda x: x["cost"],
-        reverse=True
-    )
+                        "service": service,
 
-    return {
-        "top_services": services[:10]
-    }
+                        "cost": round(amount, 2)
+                    })
+
+        services.sort(
+            key=lambda x: x["cost"],
+            reverse=True
+        )
+
+        return {
+            "top_services": services[:10]
+        }
+
+    except Exception as e:
+
+        return {
+            "top_services": [],
+            "error": str(e)
+        }
 
 # =========================================================
-# SECURITY FINDINGS
+# SECURITY
 # =========================================================
 
 @app.get("/api/security")
@@ -529,43 +477,6 @@ def security_findings():
     except:
         pass
 
-    try:
-
-        buckets = s3.list_buckets()
-
-        for bucket in buckets["Buckets"]:
-
-            bucket_name = bucket["Name"]
-
-            try:
-
-                acl = s3.get_bucket_acl(
-                    Bucket=bucket_name
-                )
-
-                for grant in acl["Grants"]:
-
-                    grantee = grant.get("Grantee", {})
-
-                    uri = grantee.get("URI", "")
-
-                    if "AllUsers" in uri:
-
-                        findings.append({
-
-                            "resource": bucket_name,
-
-                            "issue": "Public S3 bucket detected",
-
-                            "severity": "Critical"
-                        })
-
-            except:
-                pass
-
-    except:
-        pass
-
     return {
 
         "total_findings": len(findings),
@@ -574,7 +485,51 @@ def security_findings():
     }
 
 # =========================================================
-# AI INSIGHTS (OPTIMIZED)
+# FAST OLLAMA CALL
+# =========================================================
+
+def generate_ai_response(prompt):
+
+    payload = {
+
+        "model": OLLAMA_MODEL,
+
+        "prompt": prompt,
+
+        "stream": False,
+
+        "options": {
+
+            "temperature": 0,
+
+            "num_predict": 20,
+
+            "num_ctx": 128,
+
+            "top_k": 20,
+
+            "top_p": 0.7
+        }
+    }
+
+    response = session.post(
+
+        OLLAMA_URL,
+
+        json=payload,
+
+        timeout=45
+    )
+
+    result = response.json()
+
+    return result.get(
+        "response",
+        "No AI response generated."
+    )
+
+# =========================================================
+# AI INSIGHTS
 # =========================================================
 
 @app.get("/api/ai-insights")
@@ -583,62 +538,29 @@ def get_ai_insights():
     try:
 
         prompt = """
-You are an AWS FinOps AI assistant.
+Give short AWS optimization tips.
+Focus:
+1. Cost
+2. Security
+3. Performance
 
-Provide:
-- 1 cost optimization tip
-- 1 security recommendation
-- 1 performance suggestion
-
-Keep response very short and professional.
+Maximum 5 lines.
 """
 
-        payload = {
-
-            "model": OLLAMA_MODEL,
-
-            "prompt": prompt,
-
-            "stream": False,
-
-            "options": {
-
-                "temperature": 0.1,
-
-                "num_predict": 60
-            }
-        }
-
-        response = requests.post(
-
-            OLLAMA_URL,
-
-            json=payload,
-
-            timeout=40
-        )
-
-        result = response.json()
-
-        ai_response = result.get(
-            "response",
-            "No AI insights generated."
-        )
+        answer = generate_ai_response(prompt)
 
         return {
-
-            "ai_insights": ai_response
+            "ai_insights": answer
         }
 
     except Exception as e:
 
         return {
-
             "ai_insights": f"Ollama Error: {str(e)}"
         }
 
 # =========================================================
-# AI CHATOPS ASSISTANT (OPTIMIZED)
+# AI CHAT
 # =========================================================
 
 @app.post("/api/chat")
@@ -647,45 +569,13 @@ def ai_chat(request: ChatRequest):
     try:
 
         prompt = f"""
-You are an AWS Cloud AI assistant.
-
-Question:
+AWS Question:
 {request.question}
 
-Provide concise AWS optimization advice.
+Answer in maximum 4 short lines only.
 """
 
-        payload = {
-
-            "model": OLLAMA_MODEL,
-
-            "prompt": prompt,
-
-            "stream": False,
-
-            "options": {
-
-                "temperature": 0.1,
-
-                "num_predict": 80
-            }
-        }
-
-        response = requests.post(
-
-            OLLAMA_URL,
-
-            json=payload,
-
-            timeout=40
-        )
-
-        result = response.json()
-
-        answer = result.get(
-            "response",
-            "No AI response generated."
-        )
+        answer = generate_ai_response(prompt)
 
         return {
 
